@@ -1,6 +1,6 @@
 name = "GammaPeakFits"
 uuid = "8b86ffcc-b0d2-4a89-8286-ff3cc002705d"
-version = "0.2.0-DEV"
+version = "0.2.0"
 authors = ["Rene Pretsch"]
 
 [deps]

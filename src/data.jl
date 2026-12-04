@@ -1,126 +1,68 @@
 """
-    SpectrumData
+    _check_edges(edges::AbstractVector{<:Real}) -> Real
 
-Container for binned energy spectrum data.
-
-# Fields
-- `bin_centers::Vector{Float64}`: bin centers in keV
-- `bin_edges::Vector{Float64}`: bin edges in keV
-- `weights::Vector{Int}`: observed counts per bin
-- `bin_size::Float64`: width of each bin in keV
-
-# Constructors
-
-    SpectrumData(
-        bin_markers::Vector{Float64},
-        weights::Vector{Int};
-        bin_size::Union{Float64,Nothing} = nothing,
-    )
-
-Construct a `SpectrumData` from bin markers and observed counts.
-
-`bin_markers` are either the bin edges (`length(bin_markers) == length(weights) + 1`) or 
-the bin centers (`length(bin_markers) == length(weights)`). The missing set is derived 
-using `bin_size`. If `bin_size` is not supplied, it is estimated from the uniform bin 
-markers.
+Check that `edges` are valid bin edges: at least two entries, strictly increasing and
+evenly spaced. The spacing is compared with `≈`, so that rounded float edges are accepted.
 
 # Arguments
-- `bin_markers::Vector{Float64}`: bin edges or bin centers in keV
-- `weights::Vector{Int}`: observed counts per bin
-- `bin_size::Union{Float64,Nothing}`: width of each bin in keV (optional). If `nothing`, 
-  the bin size is estimated from `bin_markers`
+- `edges::AbstractVector{<:Real}`: bin edges in keV
 
 # Throws
-- An `ArgumentError` if `length(bin_markers)` is neither `length(weights)` nor
-  `length(weights) + 1`
-- An `ArgumentError` if `bin_size` is not supplied and only a single bin marker is given,
-  since the bin size cannot be estimated
-- An `ArgumentError` if the bins are not evenly spaced
-- An `ArgumentError` if `bin_size` is supplied and does not match the spacing of
-  `bin_markers`
+- An `ArgumentError` if `edges` has fewer than two entries
+- An `ArgumentError` if `edges` is not strictly increasing
+- An `ArgumentError` if the edges are not evenly spaced
 
----
-
-    SpectrumData(hist::Histogram{<:Real,1}; bin_size::Union{Float64,Nothing} = nothing)
-
-Construct a `SpectrumData` from a one-dimensional `StatsBase.Histogram` of counts, via the
-bin edges constructor above.
-
-# Throws
-- An `ArgumentError` if `hist` is a density or its weights are no non-negative whole numbers
-
-# See also
-- [`bin_energies`](@ref) to histogram single energies
-- [`sample_spectrum`](@ref) to draw synthetic data from a model
+# Returns
+- The bin width in keV (in the number type of the edges), the mean spacing of the edges
 """
-Base.@kwdef struct SpectrumData
-    bin_centers::Vector{Float64}
-    bin_edges::Vector{Float64}
-    weights::Vector{Int}
-    bin_size::Float64
+function _check_edges(edges::AbstractVector{<:Real})
+
+    length(edges) >= 2 || throw(ArgumentError("Bin edges need at least two entries"))
+
+    bin_sizes = diff(edges)
+    all(>(0), bin_sizes) || throw(ArgumentError("Bin edges must be strictly increasing"))
+
+    bin_size = mean(bin_sizes)
+    all(≈(bin_size), bin_sizes) || throw(ArgumentError("Bin edges are not evenly spaced"))
+
+    return bin_size
+
 end
 
-function SpectrumData(
-    bin_markers::Vector{Float64},
-    weights::Vector{Int};
-    bin_size::Union{Float64,Nothing} = nothing,
-)
-    binMarker_length = length(bin_markers)
-    weights_length = length(weights)
+"""
+    _check_spectrum(hist::Histogram{<:Real,1}) -> Real
 
-    if binMarker_length > 1
-        bin_sizes = bin_markers[2:end] - bin_markers[1:(end-1)]
-        mean_bin_size = mean(bin_sizes)
-        all(≈(mean_bin_size), bin_sizes) ||
-            throw(ArgumentError("Your bins are not evenly spaced"))
-        isnothing(bin_size) ||
-            bin_size ≈ mean_bin_size ||
-            throw(
-                ArgumentError(
-                    "`bin_size` $bin_size does not match the bin spacing $mean_bin_size",
-                ),
-            )
-        bin_size = something(bin_size, mean_bin_size)
-    elseif isnothing(bin_size)
-        throw(
-            ArgumentError(
-                "Bin size can not be estimated, you must supply it directly via `bin_size`",
-            ),
-        )
-    end
+Check that `hist` is a binned spectrum the fit functions can use: valid bin edges (see
+[`_check_edges`](@ref)) and counts per bin (no density) that are non-negative whole
+numbers.
 
-    if binMarker_length == weights_length
-        bin_centers = bin_markers
-        bin_edges = [bin_centers .- bin_size/2; bin_centers[end] + bin_size/2]
-    elseif binMarker_length == (weights_length + 1)
-        bin_edges = bin_markers
-        bin_centers = (bin_edges[1:(end-1)] .+ bin_edges[2:end]) ./ 2
-    else
-        throw(
-            ArgumentError(
-                "Your `bin_markers` and `weights` sizes do not match. Got $binMarker_length and $weights_length",
-            ),
-        )
-    end
+# Arguments
+- `hist::Histogram{<:Real,1}`: one-dimensional histogram of counts per bin
 
-    return SpectrumData(
-        bin_centers = bin_centers,
-        bin_edges = bin_edges,
-        weights = weights,
-        bin_size = bin_size,
-    )
-end
+# Throws
+- The `ArgumentError`s of [`_check_edges`](@ref)
+- An `ArgumentError` if `hist` is a density
+- An `ArgumentError` if a weight is no non-negative whole number
 
-function SpectrumData(hist::Histogram{<:Real,1}; bin_size::Union{Float64,Nothing} = nothing)
+# Returns
+- The bin width in keV (in the number type of the edges), the mean spacing of the bin edges
+"""
+function _check_spectrum(hist::Histogram{<:Real,1})
+
+    bin_size = _check_edges(only(hist.edges))
+
     hist.isdensity && throw(ArgumentError("`hist` is a density, counts per bin are needed"))
+
     all(w -> isinteger(w) && w >= 0, hist.weights) || throw(
         ArgumentError("`hist` has weights that are no counts (non-negative whole numbers)"),
     )
-    return SpectrumData(collect(Float64, only(hist.edges)), Int.(hist.weights); bin_size)
+
+    return bin_size
+
 end
 
 """
-    _uniform_edges(lower::Real, upper::Real, bin_size::Real)
+    _uniform_edges(lower::Real, upper::Real, bin_size::Real) -> Vector{Float64}
 
 Return the edges of uniform bins of `bin_size` from `lower` to `upper`. The edges are
 computed from integer bin indices as `lower + i * bin_size`, so that rounding neither
@@ -157,7 +99,7 @@ end
         energies::AbstractVector{<:Real},
         bin_size::Real;
         energy_range::Union{Tuple{Real,Real},Nothing} = nothing,
-    ) -> SpectrumData
+    ) -> Histogram
 
 Histogram single energies, e.g. of detector hits, into bins of `bin_size`.
 
@@ -172,108 +114,127 @@ Histogram single energies, e.g. of detector hits, into bins of `bin_size`.
 
 # Throws
 - An `ArgumentError` if `bin_size` is not positive
-- An `ArgumentError` if `energy_range` is not a whole multiple of `bin_size` wide
+- The `ArgumentError`s of [`_uniform_edges`](@ref) (with `energy_range`)
 - An `ArgumentError` if `energies` is empty and no `energy_range` is given
 
 # Returns
-- A `SpectrumData` object with the counts per bin
+- A `Histogram` with the counts per bin
 """
 function bin_energies(
     energies::AbstractVector{<:Real},
     bin_size::Real;
     energy_range::Union{Tuple{Real,Real},Nothing} = nothing,
 )
+
     bin_size > 0 || throw(ArgumentError("`bin_size` must be positive, got $bin_size"))
 
     if isnothing(energy_range)
+
         isempty(energies) && throw(
             ArgumentError("No energies to derive the range from, supply `energy_range`"),
         )
+
         first_bin = floor(Int, minimum(energies) / bin_size)
         last_bin = floor(Int, maximum(energies) / bin_size)
         bin_edges = collect(Float64, (first_bin:(last_bin+1)) .* bin_size)
+
     else
         bin_edges = _uniform_edges(energy_range..., bin_size)
     end
 
-    return SpectrumData(fit(Histogram, energies, bin_edges); bin_size = Float64(bin_size))
+    return fit(Histogram, energies, bin_edges)
+
 end
 
 """
-    rebin(data::SpectrumData, bin_size::Real) -> SpectrumData
+    rebin(hist::Histogram{<:Real,1}, bin_size::Real) -> Histogram
 
-Merge neighbouring bins of `data` into bins of `bin_size`; an incomplete group of bins at
+Merge neighbouring bins of `hist` into bins of `bin_size`; an incomplete group of bins at 
 the upper end is dropped.
 
 # Arguments
-- `data::SpectrumData`: binned spectrum
-- `bin_size::Real`: new bin width in keV, a whole multiple of `data.bin_size`
+- `hist::Histogram{<:Real,1}`: binned spectrum, see [`_check_spectrum`](@ref)
+- `bin_size::Real`: new bin width in keV, a whole multiple of the bin width of `hist`
 
 # Throws
-- An `ArgumentError` if `bin_size` is no whole multiple of `data.bin_size`
+- The `ArgumentError`s of [`_check_spectrum`](@ref)
+- An `ArgumentError` if `bin_size` is no whole multiple of the bin width of `hist`
 - An `ArgumentError` if `bin_size` is wider than the whole spectrum
 
 # Returns
-- A `SpectrumData` object with the counts per new bin
+- A `Histogram` with the counts per new bin
 """
-function rebin(data::SpectrumData, bin_size::Real)
-    factor = round(Int, bin_size / data.bin_size)
-    factor >= 1 && factor * data.bin_size ≈ bin_size || throw(
-        ArgumentError("`bin_size` $bin_size is no whole multiple of $(data.bin_size)"),
-    )
-    nbins = length(data.weights) ÷ factor
-    nbins >= 1 || throw(ArgumentError("`bin_size` $bin_size is wider than the spectrum"))
-    weights = vec(sum(reshape(data.weights[1:(nbins*factor)], factor, nbins); dims = 1))
+function rebin(hist::Histogram{<:Real,1}, bin_size::Real)
 
-    return SpectrumData(
-        data.bin_edges[1:factor:(nbins*factor+1)],
-        weights;
-        bin_size = Float64(bin_size),
-    )
+    old_bin_size = _check_spectrum(hist)
+
+    factor = round(Int, bin_size / old_bin_size)
+    factor >= 1 && factor * old_bin_size ≈ bin_size ||
+        throw(ArgumentError("`bin_size` $bin_size is no whole multiple of $old_bin_size"))
+
+    nbins = length(hist.weights) ÷ factor
+    nbins >= 1 || throw(ArgumentError("`bin_size` $bin_size is wider than the spectrum"))
+
+    weights = vec(sum(reshape(hist.weights[1:(nbins*factor)], factor, nbins); dims = 1))
+
+    return Histogram(only(hist.edges)[1:factor:(nbins*factor+1)], weights, hist.closed)
+
 end
 
 """
+    sample_spectrum(model::AbstractMeasure, edges::AbstractVector{<:Real}) -> Histogram
     sample_spectrum(
-        params::ModelParams,
-        bin_size::Real;
+        model::AbstractMeasure;
         energy_range::Tuple{Real,Real},
-    ) -> SpectrumData
+        bin_size::Real,
+    ) -> Histogram
 
-Draw a synthetic spectrum from a model: Poisson-distributed counts around the expected
-counts per bin, the model at the bin center times `bin_size`.
+Draw a synthetic spectrum from a measure model: Poisson-distributed counts around the
+expected counts per bin from [`expected_counts`](@ref).
+
+The `edges` method samples on given bin edges, e.g. `only(hist.edges)` to reproduce the
+binning of a measured spectrum. The bins must be uniform, so that the result is a valid
+spectrum for the fit functions (see [`_check_edges`](@ref)). The keyword method builds
+uniform edges from `bin_size` and `energy_range`.
 
 # Arguments
-- `params::ModelParams`: model parameters used to compute the expected counts
-- `bin_size::Real`: bin width in keV
+- `model::AbstractMeasure`: spectral model, e.g.
+  `n * GaussPeak(mu, sigma) + PolynomialShape(b)`
+- `edges::AbstractVector{<:Real}`: uniform, increasing bin edges in keV
 
 # Keyword Arguments
 - `energy_range::Tuple{Real,Real}`: lower edge of the first and upper edge of the last bin
   in keV
+- `bin_size::Real`: bin width in keV
 
 # Throws
-- An `ArgumentError` if `bin_size` is not positive or `energy_range` is not a whole
-  multiple of `bin_size` wide
+- The `ArgumentError`s of [`_check_edges`](@ref) (`edges` method)
+- The `ArgumentError`s of [`_uniform_edges`](@ref) (keyword method)
 - An `ArgumentError` if the model produces negative or non-finite expected counts
 
 # Returns
-- A `SpectrumData` object with the sampled counts per bin
-
-# See also
-- [`full_model`](@ref) for the used model
+- A `Histogram` with the sampled counts per bin
 """
-function sample_spectrum(
-    params::ModelParams,
-    bin_size::Real;
-    energy_range::Tuple{Real,Real},
-)
-    bin_edges = _uniform_edges(energy_range..., bin_size)
-    bin_centers = (bin_edges[1:(end-1)] .+ bin_edges[2:end]) ./ 2
-    expected_counts = full_model(bin_centers, params) .* bin_size
-    any(x -> !isfinite(x) || x < 0, expected_counts) && throw(
+function sample_spectrum(model::AbstractMeasure, edges::AbstractVector{<:Real})
+
+    counts = expected_counts(model, edges)
+
+    any(x -> !isfinite(x) || x < 0, counts) && throw(
         ArgumentError(
             "Model produced negative or non-finite expected counts; check parameters.",
         ),
     )
-    weights = rand.(Poisson.(expected_counts))
-    return SpectrumData(bin_edges, weights; bin_size = Float64(bin_size))
+
+    return Histogram(edges, rand.(Poisson.(counts)))
+
+end
+
+function sample_spectrum(
+    model::AbstractMeasure;
+    bin_size::Real,
+    energy_range::Tuple{Real,Real},
+)
+
+    return sample_spectrum(model, _uniform_edges(energy_range..., bin_size))
+
 end

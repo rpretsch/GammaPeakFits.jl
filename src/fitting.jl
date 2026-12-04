@@ -1,275 +1,269 @@
 """
-    poisson_ll(data::SpectrumData, params::ModelParams, configs::FitConfigs)
+    peak_priors(
+        hist::Histogram{<:Real,1};
+        mu::Union{Real,AbstractVector{<:Real}},
+        sigma::Union{Real,AbstractVector{<:Real}},
+        peak_index::Integer = 1,
+    ) -> NamedTuple
 
-Compute the Poisson log-likelihood for the model given observed counts.
+Data-driven default priors for the parameters of one peak, estimated from `hist` around its
+expected centroid `mu` and width `sigma`:
 
-The expected count in each bin is obtained by integrating [`full_model`](@ref) over the bin 
-width `bin_size`.
-The log-probability of the observed integer count `weight` is then evaluated under a
-Poisson distribution with that expected rate.
+| Name         | Default prior                               |
+| ------------ | ------------------------------------------- |
+| `n`          | `Uniform(0, 3 * peak_area)`                 |
+| `alpha`      | `Uniform(0, 1)`                             |
+| `beta`       | `Uniform(0, 1)`                             |
+| `mu`         | `Normal(mu, 0.6)`                           |
+| `sigma`      | `truncated(Normal(sigma, 0.6), eps(), Inf)` |
+| `theta`      | `Uniform(eps(), 5 * sigma)`                 |
+| `theta_low`  | `Uniform(eps(), 5 * sigma)`                 |
+| `theta_high` | `Uniform(eps(), 5 * sigma)`                 |
 
-# Arguments
-- `data::SpectrumData`: data container
-- `params::ModelParams`: model parameters
-- `configs::FitConfigs`: Fitting configurations
+`alpha` is the tail fraction and `theta` the tail scale of a peak with one tail; with two
+tails, `beta` splits `alpha` between the low-energy tail (scale `theta_low`) and the
+high-energy tail (scale `theta_high`).
 
-# Returns
-- `-Inf` if any expected counts are negative or non-finite (unphysical model configuration)
-- sum of log-likelihoods across bins (total log-likelihood) otherwise
-
-# See also
-- [`full_model`](@ref) for the underlying model
-- [`ModelParams`](@ref) for the parameter structure
-- [`AbstractIntegrationMethod`](@ref) for the integration method selection
-"""
-function poisson_ll(data::SpectrumData, params::ModelParams, configs::FitConfigs)
-    expected_counts = _expected_counts(configs.integration_method, data, params)
-    any(x -> (x < 0 || !isfinite(x)), expected_counts) &&
-        return convert(eltype(expected_counts), -Inf)
-    result_vector = logpdf.(Poisson.(max.(expected_counts, eps())), data.weights)
-    return sum(result_vector)
-end
-
-"""
-    _expected_counts(
-        method::AbstractIntegrationMethod, 
-        data::SpectrumData, 
-        params::ModelParams
-    )
-
-Compute the expected counts per bin by integrating the full model according to the 
-integration method, dispatching on `method`.
+With several peaks in the window, `mu` and `sigma` describe all of them
+([`_peak_params`](@ref)) and `peak_index` selects the one these priors are for; one block
+per fitted peak, e.g. `(peak1 = peak_priors(hist; mu, sigma, peak_index = 1), ...)`.
+`peak_area` is estimated by [`_get_peak_features`](@ref). Entries a model does not use
+(e.g. the tail entries without a tail) are ignored by [`build_prior`](@ref); single entries
+can be replaced with `merge`.
 
 # Arguments
-- `method::AbstractIntegrationMethod`: the integration method to use
-- `data::SpectrumData`: binned spectrum data
-- `params::ModelParams`: model parameters
+- `hist::Histogram{<:Real,1}`: binned spectrum, see [`_check_spectrum`](@ref), e.g. from
+  [`cut_data`](@ref)
 
-# Returns
-- An array of expected counts per bin
-
-# See also
-- [`AbstractIntegrationMethod`](@ref) for the available integration methods
-- [`poisson_ll`](@ref) for the likelihood that consumes the result
-- [`analytical_integral`](@ref), [`numerical_integral`](@ref), [`midpoint_integral`](@ref)
-  for the underlying integrals
-"""
-_expected_counts(::Analytical, data::SpectrumData, params::ModelParams) =
-    analytical_integral(data, params)
-_expected_counts(::Numerical, data::SpectrumData, params::ModelParams) =
-    numerical_integral(data, params)
-_expected_counts(::Midpoint, data::SpectrumData, params::ModelParams) =
-    midpoint_integral(data, params)
-
-"""
-    build_prior(data::SpectrumData, params::ModelParams, configs::FitConfigs)
-
-Construct a prior distribution over the model parameters for Bayesian fitting.
-
-Components that are `Disabled()` are skipped. Components set to `Enabled()` or to a 
-concrete parameter struct receive a weakly informative prior.
-
-The expected peak centroid `configs.mu` and core width `configs.sigma` are taken from 
-[`FitConfigs`](@ref) and can be tuned there.
-
-Peak-feature estimates are only computed when a peak component is enabled; for 
-background-only models the background level is estimated over the whole data range, so no 
-peak region needs to be contained in the data.
-
-# Arguments
-- `data::SpectrumData`: binned spectrum data
-- `model::ModelParams`: model specification indicating which components are enabled
-- `configs::FitConfigs`: fitting configuration
-
-# Returns
-- A `NamedTupleDist` (via `distprod`) over the enabled component parameters
+# Keyword Arguments
+- `mu::Union{Real,AbstractVector{<:Real}}`: expected centroid(s) of the known peaks in keV,
+  see [`_peak_params`](@ref)
+- `sigma::Union{Real,AbstractVector{<:Real}}`: expected width(s) of the known peaks in keV,
+  see [`_peak_params`](@ref)
+- `peak_index::Integer = 1`: index of the peak in `mu` these priors are for
 
 # Throws
-- An `ArgumentError` if both `model.peak` and `model.background` are `Disabled()`
-- An `ArgumentError` if either `model.peak` or `model.background` is set to something
-  other than its container type (`PeakParams`/`BackgroundParams`) or `Disabled()`
-- An `ArgumentError` if `model.peak` is a `PeakParams` but holds no enabled components, 
-  or analogously for `model.background`
-- An `ArgumentError` if `configs.priors` does not fit the used model
+- The `ArgumentError`s of [`_get_peak_features`](@ref)
 
-# Details
-
-The following priors are defined per enabled component:
-
-| Symbol | Prior | Component |
-| --- | --- | --- |
-| `:mu` | `Normal(configs.mu, 0.6)` | all except `background.constPoly` |
-| `:sigma` | `truncated(Normal(configs.sigma, 0.6), eps(), Inf)` | all `peak` components |
-| `:gaussian_A` | `Uniform(0, 3 * peak_area)` | `peak.gaussian` |
-| `:compton_h` | `Uniform(0, 4 * mean_background)` | `peak.compton` |
-| `:lowEnergyTail_A` | `Uniform(eps(), peak_area)` | `peak.lowEnergyTail` |
-| `:lowEnergyTail_tau` | `Uniform(eps(), 5 * configs.sigma)` | `peak.lowEnergyTail` |
-| `:highEnergyTail_A` | `Uniform(eps(), peak_area)` | `peak.highEnergyTail` |
-| `:highEnergyTail_tau` | `Uniform(eps(), 5 * configs.sigma)` | `peak.highEnergyTail` |
-| `:quadPoly_C` | `Uniform(-2b/h^2, 2b/h^2)` | `background.quadPoly` |
-| `:linPoly_C` | `Uniform(-2b/h, 2b/h)` | `background.linPoly` |
-| `:constPoly_C` | `Uniform(0, 2 * mean_background)` | `background.constPoly` |
-
-where `b` is the estimated mean background level (counts/keV) and `h` is the half-width of 
-the fit window (`configs.window_size / 2`, keV). The bounds are chosen so that each 
-polynomial term can vary by up to twice the background level across the window, making them 
-scale with the observed data (see [`background_poly_bounds`](@ref)).
-
-The ex-Gaussian tail relaxation lengths `tau` are bounded by `5 * configs.sigma`, i.e. the 
-tail decay is measured in units of the core width.
-
-Custom priors in `configs.priors` overwrite these defaults for the specified symbols.
-
-# See also
-- [`Enabled`](@ref), [`Disabled`](@ref), [`AbstractComponent`](@ref) for the component 
-  management
-- [`FitConfigs`](@ref) for tuning the `mu` and `sigma` prior centers and for custom prior 
-  overrides
-- [`ModelParams`](@ref), [`PeakParams`](@ref), [`BackgroundParams`](@ref) for the model
-  specification
-- [`poisson_ll`](@ref) for the likelihood that uses these priors
+# Returns
+- A `NamedTuple` `(n, alpha, beta, mu, sigma, theta, theta_low, theta_high)` of
+  distributions
 """
-function build_prior(data::SpectrumData, model::ModelParams, configs::FitConfigs)
-    peak_model = model.peak
-    background_model = model.background
+function peak_priors(
+    hist::Histogram{<:Real,1};
+    mu::Union{Real,AbstractVector{<:Real}},
+    sigma::Union{Real,AbstractVector{<:Real}},
+    peak_index::Integer = 1,
+)
 
-    if !is_present(peak_model) && !is_present(background_model)
-        throw(ArgumentError("No model specified"))
-    end
+    _, peak_area, _ = _get_peak_features(hist; mu, sigma, peak_index)
+    mus, sigmas = _peak_params(mu, sigma)
+    peak_mu, peak_sigma = mus[peak_index], sigmas[peak_index]
 
-    peak_model isa Disabled ||
-        peak_model isa PeakParams ||
-        throw(ArgumentError("`model.peak` must be a `PeakParams` or `Disabled()`"))
-    background_model isa Disabled ||
-        background_model isa BackgroundParams ||
-        throw(
-            ArgumentError(
-                "`model.background` must be a `BackgroundParams` or `Disabled()`",
-            ),
-        )
+    return (
+        n = Uniform(0, 3 * peak_area),
+        alpha = Uniform(0, 1),
+        beta = Uniform(0, 1),
+        mu = Normal(peak_mu, 0.6),
+        sigma = truncated(Normal(peak_sigma, 0.6), eps(), Inf),
+        theta = Uniform(eps(), 5 * peak_sigma),
+        theta_low = Uniform(eps(), 5 * peak_sigma),
+        theta_high = Uniform(eps(), 5 * peak_sigma),
+    )
 
-    has_peak_component =
-        is_present(peak_model) && (
-            is_present(peak_model.gaussian) ||
-            is_present(peak_model.lowEnergyTail) ||
-            is_present(peak_model.highEnergyTail) ||
-            is_present(peak_model.compton)
-        )
-    peak_model isa PeakParams &&
-        !has_peak_component &&
-        throw(
-            ArgumentError("`model.peak` is a `PeakParams` but holds no enabled components"),
-        )
-
-    has_background_component =
-        is_present(background_model) && (
-            is_present(background_model.quadPoly) ||
-            is_present(background_model.linPoly) ||
-            is_present(background_model.constPoly)
-        )
-    background_model isa BackgroundParams &&
-        !has_background_component &&
-        throw(
-            ArgumentError(
-                "`model.background` is a `BackgroundParams` but holds no enabled components",
-            ),
-        )
-
-    if has_peak_component
-        _, peak_area, mean_background_val = get_peak_features(data, configs)
-    else
-        mean_background_val = mean_background(data.weights, data.bin_size)
-    end
-
-    default_priors = PriorPair[]
-
-    needs_mu =
-        has_peak_component ||
-        has_background_component &&
-        (is_present(background_model.quadPoly) || is_present(background_model.linPoly))
-    needs_mu && push!(default_priors, :mu => Normal(configs.mu, 0.6))
-
-    needs_sigma = has_peak_component
-    needs_sigma &&
-        push!(default_priors, :sigma => truncated(Normal(configs.sigma, 0.6), eps(), Inf))
-
-    if is_present(peak_model)
-
-        is_present(peak_model.gaussian) &&
-            push!(default_priors, :gaussian_A => Uniform(0, 3 * peak_area))
-
-        is_present(peak_model.compton) &&
-            push!(default_priors, :compton_h => Uniform(0, 4 * mean_background_val))
-
-        if is_present(peak_model.lowEnergyTail)
-            push!(default_priors, :lowEnergyTail_A => Uniform(eps(), peak_area))
-            push!(default_priors, :lowEnergyTail_tau => Uniform(eps(), 5 * configs.sigma))
-        end
-
-        if is_present(peak_model.highEnergyTail)
-            push!(default_priors, :highEnergyTail_A => Uniform(eps(), peak_area))
-            push!(default_priors, :highEnergyTail_tau => Uniform(eps(), 5 * configs.sigma))
-        end
-
-    end
-
-    if is_present(background_model)
-
-        lin_bound, quad_bound = background_poly_bounds(mean_background_val, data, configs)
-
-        is_present(background_model.quadPoly) &&
-            push!(default_priors, :quadPoly_C => Uniform(-quad_bound, quad_bound))
-
-        is_present(background_model.linPoly) &&
-            push!(default_priors, :linPoly_C => Uniform(-lin_bound, lin_bound))
-
-        is_present(background_model.constPoly) &&
-            push!(default_priors, :constPoly_C => Uniform(0, 2 * mean_background_val))
-
-    end
-
-    if !isempty(configs.priors)
-        default_symbols = Set(first.(default_priors))
-        user_symbols = Set(first.(configs.priors))
-        extra_keys = setdiff(user_symbols, default_symbols)
-
-        isempty(extra_keys) || throw(ArgumentError("Unknown prior symbols: $(extra_keys)"))
-    end
-
-    merged_dict = Dict{Symbol,Distribution}(default_priors)
-    for (sym, dist) in configs.priors
-        merged_dict[sym] = dist
-    end
-
-    merged_priors = sort(collect(Pair.(keys(merged_dict), values(merged_dict))), by = first)
-
-    return distprod(; merged_priors...)
 end
 
 """
-    build_posterior(data::SpectrumData, priors::NamedTupleDist, configs::FitConfigs)
+    background_priors(
+        hist::Histogram{<:Real,1};
+        mu::Union{Real,AbstractVector{<:Real},Nothing} = nothing,
+        sigma::Union{Real,AbstractVector{<:Real},Nothing} = nothing,
+    ) -> NamedTuple
 
-Construct a posterior measure from observed data and a prior distribution.
+Data-driven default priors for the background parameters, from the mean background level
+`level` of `hist` (counts/keV) and the half-width `h` of its energy range:
+
+| Name | Default prior                    | Meaning                                  |
+| ---- | -------------------------------- | ---------------------------------------- |
+| `b0` | `Uniform(0, 2 * level)`          | constant term                            |
+| `b1` | `Uniform(-2 * level / h, ...)`   | linear term around the window center     |
+| `b2` | `Uniform(-2 * level / h^2, ...)` | quadratic term around the window center  |
+| `h`  | `Uniform(0, 4 * level)`          | Compton step height                      |
+
+With `mu` and `sigma` (all known peaks, [`_peak_params`](@ref)), the level is taken over
+the background region of all peaks ([`_background_mask`](@ref)), otherwise over all bins;
+in both cases floored at one count per bin. The `b1`/`b2` bounds are those of
+[`_background_poly_bounds`](@ref); they assume that the model expands the polynomial around
+the center of the range, e.g. `PolynomialShape(\$b0, \$b1, \$b2; x0 = center)`.
 
 # Arguments
-- `data::SpectrumData`: the observed spectrum data
-- `priors`: the prior distribution (result of [`build_prior`](@ref))
-- `configs::FitConfigs`: Fitting configurations
+- `hist::Histogram{<:Real,1}`: binned spectrum, see [`_check_spectrum`](@ref), e.g. from
+  [`cut_data`](@ref)
+
+# Keyword Arguments
+- `mu::Union{Real,AbstractVector{<:Real},Nothing} = nothing`: centroid(s) of the peaks to
+  exclude in keV, see [`_peak_params`](@ref)
+- `sigma::Union{Real,AbstractVector{<:Real},Nothing} = nothing`: width(s) of the peaks to
+  exclude in keV, see [`_peak_params`](@ref)
+
+# Throws
+- An `ArgumentError` if only one of `mu` and `sigma` is given
+- The `ArgumentError`s of [`_check_spectrum`](@ref)
+- With `mu` and `sigma`: the `ArgumentError`s of [`_peak_params`](@ref) and
+  [`_background_mask`](@ref)
 
 # Returns
-- A `PosteriorMeasure` wrapping the log-likelihood and prior
-
-# See also
-- [`build_prior`](@ref) for constructing the prior
-- [`poisson_ll`](@ref) for the likelihood function
-- [`ModelParams`](@ref) for the model parameter structure
+- A `NamedTuple` `(b0, b1, b2, h)` of distributions
 """
-function build_posterior(data::SpectrumData, priors::NamedTupleDist, configs::FitConfigs)
+function background_priors(
+    hist::Histogram{<:Real,1};
+    mu::Union{Real,AbstractVector{<:Real},Nothing} = nothing,
+    sigma::Union{Real,AbstractVector{<:Real},Nothing} = nothing,
+)
 
-    function _log_likelihood(params::NamedTuple)
-        model_params = ModelParams(params)
-        return poisson_ll(data, model_params, configs)
+    isnothing(mu) == isnothing(sigma) || throw(
+        ArgumentError("Give both `mu` and `sigma` to exclude peak regions, or neither"),
+    )
+
+    bin_size = _check_spectrum(hist)
+    level = if isnothing(mu)
+        _mean_background(hist.weights, bin_size)
+    else
+        mus, sigmas = _peak_params(mu, sigma)
+        bin_centers = midpoints(only(hist.edges))
+        background_mask = _background_mask(bin_centers; mu = mus, sigma = sigmas)
+        _mean_background(hist.weights[background_mask], bin_size)
     end
 
-    return PosteriorMeasure(logfuncdensity(_log_likelihood), priors)
+    edges = only(hist.edges)
+    lin_bound, quad_bound = _background_poly_bounds(level, (last(edges) - first(edges)) / 2)
+
+    return (
+        b0 = Uniform(0, 2 * level),
+        b1 = Uniform(-lin_bound, lin_bound),
+        b2 = Uniform(-quad_bound, quad_bound),
+        h = Uniform(0, 4 * level),
+    )
+
+end
+
+"""
+    build_prior(model::PropertyFunction, defaults::NamedTuple) -> NamedTupleDist
+
+Construct the prior over the parameters of a `@pf` model kernel from a, possibly nested,
+`NamedTuple` of default priors, e.g. from [`peak_priors`](@ref) and
+[`background_priors`](@ref).
+
+Each parameter path of `model` takes the matching entry of `defaults`: `\$n` takes
+`defaults.n`, `\$peak.n` takes `defaults.peak.n`; groups become nested priors. The prior
+follows the order in which the names first appear in the kernel. Entries the model does
+not use are ignored; single entries are replaced with `merge` beforehand.
+
+# Example
+
+    model = @pf \$peak.n * GaussPeak(\$peak.mu, \$peak.sigma) + PolynomialShape(\$bkg.b0)
+    defaults = (
+        peak = merge(peak_priors(hist; mu = 2614.5, sigma = 1.2), (n = Uniform(0, 1e5),)),
+        bkg = background_priors(hist; mu = 2614.5, sigma = 1.2),
+    )
+    prior = build_prior(model, defaults)
+
+# Arguments
+- `model::PropertyFunction`: model kernel `params -> measure`, built with `@pf`
+- `defaults::NamedTuple`: distributions per parameter name, `NamedTuple`s per group
+
+# Throws
+- An `ArgumentError` if a parameter path of `model` has no entry in `defaults`
+- An `ArgumentError` if the entry of a parameter group is not a `NamedTuple`
+
+# Returns
+- A `NamedTupleDist` over the parameters of `model`, nested like its parameter groups
+"""
+function build_prior(model::PropertyFunction, defaults::NamedTuple)
+    paths = map(_property_path, input_property_paths(model))
+    return _select_priors(paths, defaults)
+end
+
+# Property path of a kernel input as a tuple of names, `$peak.n` -> `(:peak, :n)`:
+_property_path(::PPath{path}) where {path} = path
+
+# Prior for the kernel `paths` from `defaults`; `group` is the path of the current group
+# in `defaults`, only for the error messages of the recursion:
+function _select_priors(paths, defaults::NamedTuple; group::Tuple = ())
+    names = unique(map(first, paths))
+    priors = map(names) do name
+        path = (group..., name)
+        haskey(defaults, name) ||
+            throw(ArgumentError("No prior for `$(join(path, '.'))` in `defaults`"))
+        entry = defaults[name]
+        rests = [Base.tail(p) for p in paths if first(p) === name]
+        any(isempty, rests) && return entry  # the kernel uses the entry as a whole
+        entry isa NamedTuple || throw(
+            ArgumentError(
+                "The entry for the group `$(join(path, '.'))` must be a `NamedTuple`, got $(typeof(entry))",
+            ),
+        )
+        return _select_priors(rests, entry; group = path)
+    end
+    return distprod(; NamedTuple{Tuple(names)}(priors)...)
+end
+
+"""
+    build_posterior(
+        hist::Histogram{<:Real,1},
+        model::PropertyFunction,
+        prior::NamedTupleDist
+    ) -> PosteriorMeasure
+
+Construct the posterior of a `@pf` model kernel for an observed spectrum: the binned
+Poisson likelihood of `hist` (LegendSpecFits' `binned_poisson_likelihood`) and `prior`.
+
+# Arguments
+- `hist::Histogram{<:Real,1}`: observed spectrum, see [`_check_spectrum`](@ref)
+- `model::PropertyFunction`: model kernel `params -> measure`, built with `@pf`
+- `prior::NamedTupleDist`: prior over the parameters of `model`, e.g. from
+  [`build_prior`](@ref)
+
+# Throws
+- The `ArgumentError`s of [`_check_spectrum`](@ref)
+- An `ArgumentError` if the names of `prior` differ from the parameters of `model`, on any
+  level of its parameter groups
+
+# Returns
+- A `PosteriorMeasure` of the likelihood and `prior`
+"""
+function build_posterior(
+    hist::Histogram{<:Real,1},
+    model::PropertyFunction,
+    prior::NamedTupleDist,
+)
+
+    _check_spectrum(hist)
+    _check_prior(prior, map(_property_path, input_property_paths(model)))
+
+    return PosteriorMeasure(binned_poisson_likelihood(model, hist), prior)
+
+end
+
+# Check that `prior` has exactly the parameters of the kernel `paths`, on every level;
+# `group` is the path of the current group, only for the error messages of the recursion:
+function _check_prior(prior::NamedTupleDist, paths; group::Tuple = ())
+    names = Tuple(unique(map(first, paths)))
+    level = isempty(group) ? "" : " in `$(join(group, '.'))`"
+    issetequal(names, propertynames(prior)) || throw(
+        ArgumentError(
+            "The prior's parameters $(propertynames(prior))$level differ from the model's $names",
+        ),
+    )
+    for name in names
+        rests = [Base.tail(p) for p in paths if first(p) === name]
+        any(isempty, rests) && continue
+        group_prior = getproperty(prior, name)
+        group_prior isa NamedTupleDist || throw(
+            ArgumentError(
+                "The prior of the group `$(join((group..., name), '.'))` must be nested",
+            ),
+        )
+        _check_prior(group_prior, rests; group = (group..., name))
+    end
 end

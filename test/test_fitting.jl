@@ -1,121 +1,115 @@
-using BAT: PosteriorMeasure
-using Distributions: Normal, Poisson, Uniform, logpdf, truncated
-using GammaPeakFits: mean_background, background_poly_bounds
+using BAT: distprod, logdensityof
+using Distributions: Normal, Uniform, truncated
+using GammaPeakFits:
+    _mean_background, _background_poly_bounds, _background_mask, _get_peak_features
+using StatsBase: Histogram, midpoints
 
 @testset "fitting" begin
 
     A = 1000.0
     MU = 2048.0
     SIGMA = 10.0
-    WINDOW = 100.0
-    model = ModelParams(
-        peak = PeakParams(gaussian = GaussianParams(A = A, mu = MU, sigma = SIGMA)),
-    )
+    WINDOW = 200.0
+    BIN_SIZE = 1.0
+
     DATA = sample_spectrum(
-        model,
-        1.0;
-        energy_range = (MU - WINDOW / 2 - 0.5, MU + WINDOW / 2 + 0.5),
+        A * GaussPeak(MU, SIGMA);
+        bin_size = BIN_SIZE,
+        energy_range = (MU - WINDOW / 2 - BIN_SIZE / 2, MU + WINDOW / 2 + BIN_SIZE / 2),
     )
-    C_CONST = 100.0
-    C_LIN = 10.0
-    CONFIGS = FitConfigs(mu = MU, sigma = SIGMA, integration_method = Midpoint())
 
-    @testset "poisson_ll" begin
+    PEAK_KERNEL = @pf $n * (
+        (1 - $alpha) * GaussPeak($mu, $sigma) + $alpha * LowETailPeak($mu, $sigma, $theta)
+    ) + PolynomialShape($b0)
+    NESTED_KERNEL =
+        @pf $peak.n * GaussPeak($peak.mu, $peak.sigma) + PolynomialShape($bkg.b0)
 
-        @testset "Basic likelihood with constant model" begin
+    DEFAULTS = (
+        peak = peak_priors(DATA; mu = MU, sigma = SIGMA),
+        bkg = background_priors(DATA; mu = MU, sigma = SIGMA),
+    )
 
-            data = SpectrumData(
-                bin_centers = [2048.0],
-                bin_edges = [2047.5, 2048.5],
-                weights = [10],
-                bin_size = 1.0,
-            )
-            model_params = ModelParams(
-                background = BackgroundParams(constPoly = ConstPolyParams(C = C_CONST)),
-            )
-            ll = poisson_ll(data, model_params, CONFIGS)
-            expected_ll = logpdf(Poisson(C_CONST), 10)
-            @test ll == expected_ll
+    UNEVEN_HIST = Histogram([0.0, 1.0, 3.0], [1, 2])
 
-        end
+    @testset "default blocks" begin
 
-        @testset "Sums per-bin likelihoods exactly" begin
+        @testset "peak_priors" begin
 
-            data = SpectrumData(
-                bin_centers = [2047.0, 2048.0, 2049.0],
-                bin_edges = [2046.5, 2047.5, 2048.5, 2049.5],
-                weights = [10, 14, 12],
-                bin_size = 1.0,
-            )
-            model_params = ModelParams(
-                background = BackgroundParams(constPoly = ConstPolyParams(C = C_CONST)),
-            )
-            ll = poisson_ll(data, model_params, CONFIGS)
-            expected_ll = sum(logpdf.(Poisson(C_CONST), data.weights))
-            @test ll == expected_ll
+            @testset "one peak" begin
+                priors = peak_priors(DATA; mu = MU, sigma = SIGMA)
+                _, peak_area, _ = _get_peak_features(DATA; mu = MU, sigma = SIGMA)
 
-        end
+                @test keys(priors) ==
+                      (:n, :alpha, :beta, :mu, :sigma, :theta, :theta_low, :theta_high)
+                @test priors.n == Uniform(0, 3 * peak_area)
+                @test priors.alpha == Uniform(0, 1)
+                @test priors.beta == Uniform(0, 1)
+                @test priors.mu == Normal(MU, 0.6)
+                @test priors.sigma == truncated(Normal(SIGMA, 0.6), eps(), Inf)
+                @test priors.theta == Uniform(eps(), 5 * SIGMA)
+                @test priors.theta_low == Uniform(eps(), 5 * SIGMA)
+                @test priors.theta_high == Uniform(eps(), 5 * SIGMA)
+            end
 
-        @testset "Likelihood with gaussian peak" begin
+            @testset "selected one of several peaks" begin
+                mus = [MU - 40, MU]
+                sigma = 2.0
+                priors = peak_priors(DATA; mu = mus, sigma, peak_index = 2)
+                _, peak_area, _ = _get_peak_features(DATA; mu = mus, sigma, peak_index = 2)
 
-            model_params = ModelParams(
-                peak = PeakParams(gaussian = GaussianParams(A = A, mu = MU, sigma = SIGMA)),
-            )
-            ll = poisson_ll(DATA, model_params, CONFIGS)
-            @test isfinite(ll)
+                @test priors.n == Uniform(0, 3 * peak_area)
+                @test priors.mu == Normal(MU, 0.6)
+                @test priors.sigma == truncated(Normal(sigma, 0.6), eps(), Inf)
+                @test priors.theta == Uniform(eps(), 5 * sigma)
+                @test priors.theta_low == Uniform(eps(), 5 * sigma)
+                @test priors.theta_high == Uniform(eps(), 5 * sigma)
+            end
 
-        end
-
-        @testset "Reject negative model" begin
-
-            model_params = ModelParams(
-                background = BackgroundParams(linPoly = LinPolyParams(C = C_LIN, mu = MU)),
-            )
-            @test isinf(poisson_ll(DATA, model_params, CONFIGS))
+            @testset "throws" begin
+                # sigma not positive, rejected by _get_peak_features
+                @test_throws ArgumentError peak_priors(DATA; mu = MU, sigma = 0.0)
+            end
 
         end
 
-        @testset "Non-finite expected counts give -Inf" begin
+        @testset "background_priors" begin
 
-            model_params = ModelParams(
-                peak = PeakParams(
-                    gaussian = GaussianParams(A = 1.0e308, mu = MU, sigma = 0.1),
-                ),
-            )
-            ll = poisson_ll(
-                DATA,
-                model_params,
-                FitConfigs(mu = MU, sigma = 0.1, integration_method = Midpoint()),
-            )
-            @test ll == -Inf
+            @testset "without a peak, level over all bins" begin
+                # DATA covers MU ± (WINDOW + BIN_SIZE) / 2
+                half_range = (WINDOW + BIN_SIZE) / 2
+                priors = background_priors(DATA)
+                level = _mean_background(DATA.weights, BIN_SIZE)
+                lin_bound, quad_bound = _background_poly_bounds(level, half_range)
+                @test keys(priors) == (:b0, :b1, :b2, :h)
+                @test priors.b0 == Uniform(0, 2 * level)
+                @test priors.b1 == Uniform(-lin_bound, lin_bound)
+                @test priors.b2 == Uniform(-quad_bound, quad_bound)
+                @test priors.h == Uniform(0, 4 * level)
+            end
 
-        end
+            @testset "with peaks, level outside mu ± 5 sigma of all of them" begin
+                mus = [MU, MU + 60]
+                priors = background_priors(DATA; mu = mus, sigma = SIGMA)
+                centers = midpoints(only(DATA.edges))
+                mask = _background_mask(centers; mu = mus, sigma = [SIGMA, SIGMA])
+                level = _mean_background(DATA.weights[mask], BIN_SIZE)
+                @test priors.b0 == Uniform(0, 2 * level)
+            end
 
-        @testset "Integration method dispatch" begin
-
-            model_params = ModelParams(
-                background = BackgroundParams(constPoly = ConstPolyParams(C = C_CONST)),
-            )
-
-            ll_analytical = poisson_ll(
-                DATA,
-                model_params,
-                FitConfigs(mu = MU, sigma = SIGMA, integration_method = Analytical()),
-            )
-            ll_numerical = poisson_ll(
-                DATA,
-                model_params,
-                FitConfigs(mu = MU, sigma = SIGMA, integration_method = Numerical()),
-            )
-            ll_midpoint = poisson_ll(
-                DATA,
-                model_params,
-                FitConfigs(mu = MU, sigma = SIGMA, integration_method = Midpoint()),
-            )
-
-            @test isfinite(ll_analytical)
-            @test ll_analytical == ll_numerical
-            @test ll_analytical == ll_midpoint
+            @testset "throws" begin
+                # Only one of mu and sigma given
+                @test_throws ArgumentError background_priors(DATA; mu = MU)
+                # Uneven bins without a peak, rejected by _check_spectrum
+                @test_throws ArgumentError background_priors(UNEVEN_HIST)
+                # Two widths for one peak, rejected by _peak_params
+                @test_throws ArgumentError background_priors(
+                    DATA;
+                    mu = MU,
+                    sigma = [SIGMA, SIGMA],
+                )
+                # mu ± 5 sigma covers all bins, rejected by _background_mask
+                @test_throws ArgumentError background_priors(DATA; mu = MU, sigma = 30.0)
+            end
 
         end
 
@@ -123,293 +117,82 @@ using GammaPeakFits: mean_background, background_poly_bounds
 
     @testset "build_prior" begin
 
-        @testset "Throws on empty model" begin
-
-            model_params = ModelParams()
-            @test_throws ArgumentError build_prior(DATA, model_params, CONFIGS)
-
+        @testset "flat kernel takes the used entries" begin
+            prior = build_prior(PEAK_KERNEL, merge(DEFAULTS.peak, DEFAULTS.bkg))
+            @test propertynames(prior) == (:n, :alpha, :mu, :sigma, :theta, :b0)
+            @test prior.n == DEFAULTS.peak.n
+            @test prior.b0 == DEFAULTS.bkg.b0
         end
 
-        @testset "Throws on enabled-but-empty containers" begin
-
-            model_params = ModelParams(peak = PeakParams())
-            @test_throws ArgumentError build_prior(DATA, model_params, CONFIGS)
-
-            model_params = ModelParams(background = BackgroundParams())
-            @test_throws ArgumentError build_prior(DATA, model_params, CONFIGS)
-
-            model_params = ModelParams(peak = PeakParams(), background = BackgroundParams())
-            @test_throws ArgumentError build_prior(DATA, model_params, CONFIGS)
-
+        @testset "override via merge" begin
+            defaults = merge(DEFAULTS.peak, DEFAULTS.bkg, (n = Uniform(0, A),))
+            @test build_prior(PEAK_KERNEL, defaults).n == Uniform(0, A)
         end
 
-        @testset "Throws on empty containers next to a valid block" begin
+        @testset "nested kernel gives a nested prior" begin
+            prior = build_prior(NESTED_KERNEL, DEFAULTS)
+            @test propertynames(prior) == (:peak, :bkg)
+            @test propertynames(prior.peak) == (:n, :mu, :sigma)
+            @test propertynames(prior.bkg) == (:b0,)
+            @test prior.peak.n == DEFAULTS.peak.n
+        end
 
-            model_params = ModelParams(
-                peak = PeakParams(),
-                background = BackgroundParams(constPoly = Enabled()),
+        @testset "kernel using a group as a whole takes its entry" begin
+            whole_group_kernel =
+                @pf getproperty($peak, :n) * GaussPeak(getproperty($peak, :mu), SIGMA)
+            prior = build_prior(whole_group_kernel, DEFAULTS)
+            @test propertynames(prior) == (:peak,)
+            @test propertynames(prior.peak) == keys(DEFAULTS.peak)
+        end
+
+        @testset "throws" begin
+            # Missing entry
+            @test_throws ArgumentError build_prior(NESTED_KERNEL, (peak = DEFAULTS.peak,))
+            # Group entry is no NamedTuple
+            @test_throws ArgumentError build_prior(
+                NESTED_KERNEL,
+                (peak = DEFAULTS.peak, bkg = Uniform(0, 1)),
             )
-            @test_throws ArgumentError build_prior(DATA, model_params, CONFIGS)
-
-            model_params = ModelParams(
-                peak = PeakParams(gaussian = Enabled()),
-                background = BackgroundParams(),
-            )
-            @test_throws ArgumentError build_prior(DATA, model_params, CONFIGS)
-
-        end
-
-        @testset "Throws on non-container peak and background values" begin
-
-            model_params = ModelParams(peak = Enabled())
-            @test_throws ArgumentError build_prior(DATA, model_params, CONFIGS)
-
-            model_params = ModelParams(peak = GaussianParams(A = A, mu = MU, sigma = SIGMA))
-            @test_throws ArgumentError build_prior(DATA, model_params, CONFIGS)
-
-            model_params = ModelParams(background = Enabled())
-            @test_throws ArgumentError build_prior(DATA, model_params, CONFIGS)
-
-            model_params = ModelParams(background = ConstPolyParams(C = C_CONST))
-            @test_throws ArgumentError build_prior(DATA, model_params, CONFIGS)
-
-        end
-
-        @testset "mu prior always except in constPoly background" begin
-
-            model_params = ModelParams(background = BackgroundParams(constPoly = Enabled()))
-            prior = build_prior(DATA, model_params, CONFIGS)
-            @test !hasproperty(prior, :mu)
-            model_params = ModelParams(peak = PeakParams(gaussian = Enabled()))
-            prior = build_prior(DATA, model_params, CONFIGS)
-            @test hasproperty(prior, :mu)
-            @test prior.mu isa Normal
-            @test prior.mu.μ == MU
-
-        end
-
-        @testset "sigma prior conditional on peak components" begin
-
-            model_params_noSigma =
-                ModelParams(background = BackgroundParams(quadPoly = Enabled()))
-            prior_noSigma = build_prior(DATA, model_params_noSigma, CONFIGS)
-            @test !hasproperty(prior_noSigma, :sigma)
-
-            model_params_sigma = ModelParams(peak = PeakParams(gaussian = Enabled()))
-
-            prior_sigma = build_prior(DATA, model_params_sigma, CONFIGS)
-            @test hasproperty(prior_sigma, :sigma)
-            @test prior_sigma.sigma.untruncated isa Normal
-            @test prior_sigma.sigma.untruncated.μ == SIGMA
-
-        end
-
-        @testset "Disabled components produce no prior entries" begin
-
-            model_params = ModelParams(peak = PeakParams(gaussian = Enabled()))
-            prior = build_prior(DATA, model_params, CONFIGS)
-            @test hasproperty(prior, :gaussian_A)
-            @test !hasproperty(prior, :compton_h)
-            @test !hasproperty(prior, :quadPoly_C)
-
-        end
-
-        @testset "Polynomial background priors scale with the data" begin
-
-            model_params = ModelParams(
-                background = BackgroundParams(quadPoly = Enabled(), linPoly = Enabled()),
-            )
-            prior = build_prior(DATA, model_params, CONFIGS)
-
-            # Background-only model: the level is estimated over the whole data range
-            background = mean_background(DATA.weights, DATA.bin_size)
-            lin_bound, quad_bound = background_poly_bounds(background, DATA, CONFIGS)
-
-            @test prior.linPoly_C isa Uniform
-            @test prior.linPoly_C.a == - lin_bound
-            @test prior.linPoly_C.b == lin_bound
-            @test prior.quadPoly_C isa Uniform
-            @test prior.quadPoly_C.a == - quad_bound
-            @test prior.quadPoly_C.b == quad_bound
-
-        end
-
-        @testset "Tail priors scale with the core width" begin
-
-            model_params = ModelParams(
-                peak = PeakParams(
-                    gaussian = Enabled(),
-                    lowEnergyTail = Enabled(),
-                    highEnergyTail = Enabled(),
-                ),
-            )
-            prior = build_prior(DATA, model_params, CONFIGS)
-
-            @test prior.lowEnergyTail_tau isa Uniform
-            @test prior.lowEnergyTail_tau.a == eps()
-            @test prior.lowEnergyTail_tau.b == 5 * SIGMA
-            @test prior.highEnergyTail_tau isa Uniform
-            @test prior.highEnergyTail_tau.a == eps()
-            @test prior.highEnergyTail_tau.b == 5 * SIGMA
-
-        end
-
-        @testset "Sanity floors yield valid prior bounds" begin
-
-            model_params = ModelParams(
-                peak = PeakParams(gaussian = Enabled()),
-                background = BackgroundParams(constPoly = Enabled()),
-            )
-            configs = FitConfigs(mu = 3.0, sigma = 0.5)
-
-            @testset "Zero background counts" begin
-
-                data = SpectrumData(
-                    bin_centers = [1.0, 2.0, 3.0, 4.0, 5.0],
-                    bin_edges = [0.5, 1.5, 2.5, 3.5, 4.5, 5.5],
-                    weights = [0, 0, 10, 0, 0],
-                    bin_size = 1.0,
-                )
-                prior = build_prior(data, model_params, configs)
-
-                @test prior.gaussian_A isa Uniform
-                @test prior.constPoly_C isa Uniform
-                @test prior.gaussian_A.b > 0
-                # Mean background is floored at one count per bin:
-                @test prior.constPoly_C.b ≈ 2.0
-
-            end
-
-            @testset "No peak above background" begin
-
-                data = SpectrumData(
-                    bin_centers = [1.0, 2.0, 3.0, 4.0, 5.0],
-                    bin_edges = [0.5, 1.5, 2.5, 3.5, 4.5, 5.5],
-                    weights = [4, 4, 0, 0, 4],
-                    bin_size = 1.0,
-                )
-                prior = build_prior(data, model_params, configs)
-
-                @test prior.gaussian_A isa Uniform
-                @test prior.gaussian_A.b > 0
-                @test prior.constPoly_C isa Uniform
-                @test prior.constPoly_C.b > 0
-
-            end
-
-        end
-
-        @testset "Custom priors propagate into the combined prior" begin
-
-            configs = FitConfigs(
-                mu = MU,
-                sigma = SIGMA,
-                priors = [:gaussian_A => truncated(Normal(1000, 10), 0, Inf)],
-            )
-            model_params = ModelParams(peak = PeakParams(gaussian = Enabled()))
-            combined_prior = build_prior(DATA, model_params, configs)
-
-            @test combined_prior.gaussian_A.untruncated isa Normal
-            @test combined_prior.gaussian_A.untruncated.μ == 1000
-            @test combined_prior.gaussian_A.untruncated.σ == 10
-
-        end
-
-        @testset "Unknown custom priors are rejected" begin
-
-            configs = FitConfigs(
-                mu = MU,
-                sigma = SIGMA,
-                priors = [:gaussian_smth => truncated(Normal(1000, 10), 0, Inf)],
-            )
-            model_params = ModelParams(peak = PeakParams(gaussian = Enabled()))
-            @test_throws ArgumentError build_prior(DATA, model_params, configs)
-
         end
 
     end
 
     @testset "build_posterior" begin
 
-        model_params = ModelParams(
-            peak = PeakParams(gaussian = Enabled()),
-            background = BackgroundParams(constPoly = Enabled()),
-        )
-        prior = build_prior(DATA, model_params, CONFIGS)
+        prior = build_prior(PEAK_KERNEL, merge(DEFAULTS.peak, DEFAULTS.bkg))
 
-        @testset "Return type" begin
-
-            posterior = build_posterior(DATA, prior, CONFIGS)
-            @test posterior isa PosteriorMeasure
-
-            param_values = (mu = MU, sigma = SIGMA, gaussian_A = A, constPoly_C = C_CONST)
-            expected = poisson_ll(
-                DATA,
-                ModelParams(
-                    peak = PeakParams(
-                        gaussian = GaussianParams(A = A, mu = MU, sigma = SIGMA),
-                    ),
-                    background = BackgroundParams(constPoly = ConstPolyParams(C = C_CONST)),
-                ),
-                CONFIGS,
-            )
-            @test posterior.likelihood._log_f(param_values) == expected
-            @test isfinite(expected)
-
+        @testset "posterior of the kernel and the prior" begin
+            posterior = build_posterior(DATA, PEAK_KERNEL, prior)
+            @test isfinite(logdensityof(posterior, rand(prior)))
         end
 
-        @testset "Posterior with only peak (no background)" begin
-
-            model_params_peak = ModelParams(peak = PeakParams(gaussian = Enabled()))
-            prior_peak = build_prior(DATA, model_params_peak, CONFIGS)
-            posterior = build_posterior(DATA, prior_peak, CONFIGS)
-            @test posterior isa PosteriorMeasure
-
-            param_values = (mu = MU, sigma = SIGMA, gaussian_A = A)
-            expected = poisson_ll(
-                DATA,
-                ModelParams(
-                    peak = PeakParams(
-                        gaussian = GaussianParams(A = A, mu = MU, sigma = SIGMA),
-                    ),
-                ),
-                CONFIGS,
-            )
-            @test posterior.likelihood._log_f(param_values) == expected
-            @test isfinite(expected)
-
+        @testset "nested kernel and prior" begin
+            nested_prior = build_prior(NESTED_KERNEL, DEFAULTS)
+            posterior = build_posterior(DATA, NESTED_KERNEL, nested_prior)
+            @test isfinite(logdensityof(posterior, rand(nested_prior)))
         end
 
-        @testset "Posterior with only background (no peak)" begin
-
-            model_params_background =
-                ModelParams(background = BackgroundParams(constPoly = Enabled()))
-            prior_background = build_prior(DATA, model_params_background, CONFIGS)
-            posterior = build_posterior(DATA, prior_background, CONFIGS)
-            @test posterior isa PosteriorMeasure
-
-            param_values = (constPoly_C = C_CONST,)
-            expected = poisson_ll(
-                DATA,
-                ModelParams(
-                    background = BackgroundParams(constPoly = ConstPolyParams(C = C_CONST)),
-                ),
-                CONFIGS,
+        @testset "throws" begin
+            # Uneven bins, rejected by _check_spectrum
+            @test_throws ArgumentError build_posterior(UNEVEN_HIST, PEAK_KERNEL, prior)
+            # Prior without `b0` does not match the kernel
+            prior_without_b0 = distprod(
+                n = prior.n,
+                alpha = prior.alpha,
+                mu = prior.mu,
+                sigma = prior.sigma,
+                theta = prior.theta,
             )
-            @test posterior.likelihood._log_f(param_values) == expected
-            @test isfinite(expected)
-
-        end
-
-        @testset "Unphysical parameters give -Inf" begin
-
-            model_params = ModelParams(background = BackgroundParams(linPoly = Enabled()))
-            prior = build_prior(DATA, model_params, CONFIGS)
-            posterior = build_posterior(DATA, prior, CONFIGS)
-
-            param_values = (mu = MU, linPoly_C = C_LIN)
-            @test posterior.likelihood._log_f(param_values) == -Inf
-
+            @test_throws ArgumentError build_posterior(DATA, PEAK_KERNEL, prior_without_b0)
+            # Nested group `peak` without `sigma` does not match the kernel
+            nested_prior = build_prior(NESTED_KERNEL, DEFAULTS)
+            peak_without_sigma =
+                distprod(n = nested_prior.peak.n, mu = nested_prior.peak.mu)
+            mismatched = distprod(peak = peak_without_sigma, bkg = nested_prior.bkg)
+            @test_throws ArgumentError build_posterior(DATA, NESTED_KERNEL, mismatched)
+            # Group `peak` of the prior is not nested, but the kernel uses `peak.n`, …
+            flat_group = distprod(peak = Uniform(0, 1), bkg = nested_prior.bkg)
+            @test_throws ArgumentError build_posterior(DATA, NESTED_KERNEL, flat_group)
         end
 
     end

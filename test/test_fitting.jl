@@ -39,12 +39,16 @@ using StatsBase: Histogram, midpoints
                 priors = peak_priors(DATA; mu = MU, sigma = SIGMA)
                 _, peak_area, _ = _get_peak_features(DATA; mu = MU, sigma = SIGMA)
 
-                @test keys(priors) == (:n, :alpha, :mu, :sigma, :theta)
+                @test keys(priors) ==
+                      (:n, :alpha, :beta, :mu, :sigma, :theta, :theta_low, :theta_high)
                 @test priors.n == Uniform(0, 3 * peak_area)
                 @test priors.alpha == Uniform(0, 1)
+                @test priors.beta == Uniform(0, 1)
                 @test priors.mu == Normal(MU, 0.6)
                 @test priors.sigma == truncated(Normal(SIGMA, 0.6), eps(), Inf)
                 @test priors.theta == Uniform(eps(), 5 * SIGMA)
+                @test priors.theta_low == Uniform(eps(), 5 * SIGMA)
+                @test priors.theta_high == Uniform(eps(), 5 * SIGMA)
             end
 
             @testset "selected one of several peaks" begin
@@ -57,6 +61,8 @@ using StatsBase: Histogram, midpoints
                 @test priors.mu == Normal(MU, 0.6)
                 @test priors.sigma == truncated(Normal(sigma, 0.6), eps(), Inf)
                 @test priors.theta == Uniform(eps(), 5 * sigma)
+                @test priors.theta_low == Uniform(eps(), 5 * sigma)
+                @test priors.theta_high == Uniform(eps(), 5 * sigma)
             end
 
             @testset "throws" begin

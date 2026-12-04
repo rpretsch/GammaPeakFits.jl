@@ -87,19 +87,23 @@ Bin masses of these shapes are exact (differences of their cumulative
 functions); measures without one are integrated per bin with Simpson's rule,
 which can miss peaks that are narrow compared to the bins.
 
-A peak with a low-energy tail on a linear background:
+A peak with tails on both sides, a Compton step and a quadratic background:
 
 ```julia
 model = @pf $n * (
                 (1 - $alpha) * GaussPeak($mu, $sigma)
-                + $alpha * LowETailPeak($mu, $sigma, $theta)
-            ) + PolynomialShape($b0, $b1; x0 = 2048.0)
+                + $alpha * (
+                    (1 - $beta) * LowETailPeak($mu, $sigma, $theta_low)
+                    + $beta * HighETailPeak($mu, $sigma, $theta_high)
+                )
+            ) + $h * GaussianStep($mu, $sigma) + PolynomialShape($b0, $b1, $b2; x0 = 2048.0)
 ```
 
-`n` is the number of peak counts and `alpha` the tail fraction. Parameters can
-be grouped, e.g. `$peak.n`, `$peak.mu`; the prior is then nested in the same
-way. `expected_counts(model(params), hist)` gives the expected counts per bin,
-e.g. for plotting a fit; `densityof(model(params), x)` gives the density in
+`n` is the number of peak counts, `alpha` the fraction of them in the tails and
+`beta` the share of the high-energy tail in that fraction. Parameters can be
+grouped, e.g. `$peak.n`, `$peak.mu`; the prior is then nested in the same way.
+`expected_counts(model(params), hist)` gives the expected counts per bin, e.g.
+for plotting a fit; `densityof(model(params), x)` gives the density in
 counts/keV at the energy `x`, e.g. for a smooth curve (times the bin size to
 draw it over a histogram).
 
@@ -108,17 +112,23 @@ draw it over a histogram).
 `peak_priors(hist; mu, sigma)` and `background_priors(hist; mu, sigma)` return
 `NamedTuple`s of weakly informative default priors estimated from the data:
 
-| Name    | Default prior                                | Block               |
-| ------- | -------------------------------------------- | ------------------- |
-| `n`     | `Uniform(0, 3 * peak_area)`                  | `peak_priors`       |
-| `alpha` | `Uniform(0, 1)`                              | `peak_priors`       |
-| `mu`    | `Normal(mu, 0.6)`                            | `peak_priors`       |
-| `sigma` | `truncated(Normal(sigma, 0.6), eps(), Inf)`  | `peak_priors`       |
-| `theta` | `Uniform(eps(), 5 * sigma)`                  | `peak_priors`       |
-| `b0`    | `Uniform(0, 2 * level)`                      | `background_priors` |
-| `b1`    | `Uniform(-2 * level / h, 2 * level / h)`     | `background_priors` |
-| `b2`    | `Uniform(-2 * level / h^2, 2 * level / h^2)` | `background_priors` |
-| `h`     | `Uniform(0, 4 * level)`                      | `background_priors` |
+| Name         | Default prior                                | Block               |
+| ------------ | -------------------------------------------- | ------------------- |
+| `n`          | `Uniform(0, 3 * peak_area)`                  | `peak_priors`       |
+| `alpha`      | `Uniform(0, 1)`                              | `peak_priors`       |
+| `beta`       | `Uniform(0, 1)`                              | `peak_priors`       |
+| `mu`         | `Normal(mu, 0.6)`                            | `peak_priors`       |
+| `sigma`      | `truncated(Normal(sigma, 0.6), eps(), Inf)`  | `peak_priors`       |
+| `theta`      | `Uniform(eps(), 5 * sigma)`                  | `peak_priors`       |
+| `theta_low`  | `Uniform(eps(), 5 * sigma)`                  | `peak_priors`       |
+| `theta_high` | `Uniform(eps(), 5 * sigma)`                  | `peak_priors`       |
+| `b0`         | `Uniform(0, 2 * level)`                      | `background_priors` |
+| `b1`         | `Uniform(-2 * level / h, 2 * level / h)`     | `background_priors` |
+| `b2`         | `Uniform(-2 * level / h^2, 2 * level / h^2)` | `background_priors` |
+| `h`          | `Uniform(0, 4 * level)`                      | `background_priors` |
+
+`theta` is the tail scale of a peak with one tail, `theta_low`/`theta_high`
+those of the two tails above.
 
 `peak_area` is estimated from the highest count rate within `mu ± 3 sigma` above
 the mean background `level` (counts/keV) outside `mu ± 5 sigma`; both are

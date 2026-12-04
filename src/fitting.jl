@@ -9,19 +9,26 @@
 Data-driven default priors for the parameters of one peak, estimated from `hist` around its
 expected centroid `mu` and width `sigma`:
 
-| Name    | Default prior                               |
-| ------- | ------------------------------------------- |
-| `n`     | `Uniform(0, 3 * peak_area)`                 |
-| `alpha` | `Uniform(0, 1)`                             |
-| `mu`    | `Normal(mu, 0.6)`                           |
-| `sigma` | `truncated(Normal(sigma, 0.6), eps(), Inf)` |
-| `theta` | `Uniform(eps(), 5 * sigma)`                 |
+| Name         | Default prior                               |
+| ------------ | ------------------------------------------- |
+| `n`          | `Uniform(0, 3 * peak_area)`                 |
+| `alpha`      | `Uniform(0, 1)`                             |
+| `beta`       | `Uniform(0, 1)`                             |
+| `mu`         | `Normal(mu, 0.6)`                           |
+| `sigma`      | `truncated(Normal(sigma, 0.6), eps(), Inf)` |
+| `theta`      | `Uniform(eps(), 5 * sigma)`                 |
+| `theta_low`  | `Uniform(eps(), 5 * sigma)`                 |
+| `theta_high` | `Uniform(eps(), 5 * sigma)`                 |
+
+`alpha` is the tail fraction and `theta` the tail scale of a peak with one tail; with two
+tails, `beta` splits `alpha` between the low-energy tail (scale `theta_low`) and the
+high-energy tail (scale `theta_high`).
 
 With several peaks in the window, `mu` and `sigma` describe all of them
 ([`_peak_params`](@ref)) and `peak_index` selects the one these priors are for; one block
 per fitted peak, e.g. `(peak1 = peak_priors(hist; mu, sigma, peak_index = 1), ...)`.
 `peak_area` is estimated by [`_get_peak_features`](@ref). Entries a model does not use
-(e.g. `alpha`, `theta` without a tail) are ignored by [`build_prior`](@ref); single entries
+(e.g. the tail entries without a tail) are ignored by [`build_prior`](@ref); single entries
 can be replaced with `merge`.
 
 # Arguments
@@ -39,7 +46,8 @@ can be replaced with `merge`.
 - The `ArgumentError`s of [`_get_peak_features`](@ref)
 
 # Returns
-- A `NamedTuple` `(n, alpha, mu, sigma, theta)` of distributions
+- A `NamedTuple` `(n, alpha, beta, mu, sigma, theta, theta_low, theta_high)` of
+  distributions
 """
 function peak_priors(
     hist::Histogram{<:Real,1};
@@ -55,9 +63,12 @@ function peak_priors(
     return (
         n = Uniform(0, 3 * peak_area),
         alpha = Uniform(0, 1),
+        beta = Uniform(0, 1),
         mu = Normal(peak_mu, 0.6),
         sigma = truncated(Normal(peak_sigma, 0.6), eps(), Inf),
         theta = Uniform(eps(), 5 * peak_sigma),
+        theta_low = Uniform(eps(), 5 * peak_sigma),
+        theta_high = Uniform(eps(), 5 * peak_sigma),
     )
 
 end
